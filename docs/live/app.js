@@ -76,6 +76,50 @@
   function stat(k, v, s) { return h("div", { class: "stat" }, h("div", { class: "k", text: k }), h("div", { class: "v", text: v }), s ? h("div", { class: "s", text: s }) : null); }
   function fact(k, v) { return h("div", { class: "fact" }, h("div", { class: "k", text: k }), h("div", { class: "v", text: v == null ? "–" : String(v) })); }
 
+  /* ---- statistics over a study's runs ---- */
+  function nums(xs) { return xs.filter(function (x) { return typeof x === "number" && isFinite(x); }).sort(function (a, b) { return a - b; }); }
+  function quantile(xs, p) { xs = nums(xs); if (!xs.length) return null; var i = (xs.length - 1) * p, lo = Math.floor(i), hi = Math.ceil(i); return xs[lo] + (xs[hi] - xs[lo]) * (i - lo); }
+  function mean(xs) { xs = nums(xs); if (!xs.length) return null; var t = 0; xs.forEach(function (x) { t += x; }); return t / xs.length; }
+  function wilson(k, n) {   // 95% interval for a proportion, in percent
+    if (!n) return null; var z = 1.96, p = k / n, d = 1 + z * z / n, c = p + z * z / (2 * n), w = z * Math.sqrt(p * (1 - p) / n + z * z / (4 * n * n));
+    return [100 * (c - w) / d, 100 * (c + w) / d];
+  }
+  function f1(x) { return x == null ? "–" : (Math.round(x * 10) / 10).toFixed(1); }
+  function pct(k, n) { return n ? (100 * k / n).toFixed(0) + "%" : "–"; }
+  function agentMin(r) { return r.agent_seconds == null ? null : r.agent_seconds / 60; }
+  function wallSec(r, now) { var a = Date.parse(r.started_at || ""), b = r.finished_at ? Date.parse(r.finished_at) : (r.status === "running" || r.status === "stalled" ? now : NaN); return isFinite(a) && isFinite(b) ? (b - a) / 1000 : null; }
+  function isFinal(r) { return ["running", "stalled", "pending"].indexOf(r.status) < 0; }
+  function atLimit(r) { return r.agent_seconds != null && r.agent_seconds >= 5390; }
+  // whole-study timing: first start to last finish (or now while it runs), agent-hours, peak tasks running at once
+  function timing(runs) {
+    var now = Date.now(), ev = [], t0 = Infinity, t1 = -Infinity, agent = 0, live = false;
+    runs.forEach(function (r) {
+      var a = Date.parse(r.started_at || ""); if (!isFinite(a)) return;
+      var w = wallSec(r, now), b = w == null ? NaN : a + w * 1000;
+      if (!r.finished_at) live = live || r.status === "running" || r.status === "stalled";
+      t0 = Math.min(t0, a); if (isFinite(b)) { t1 = Math.max(t1, b); ev.push([a, 1], [b, -1]); }
+      agent += r.agent_seconds || 0;
+    });
+    ev.sort(function (x, y) { return x[0] - y[0] || x[1] - y[1]; });
+    var cur = 0, peak = 0; ev.forEach(function (e) { cur += e[1]; if (cur > peak) peak = cur; });
+    var fin = runs.filter(isFinal).length, wall = isFinite(t0) && isFinite(t1) ? (t1 - t0) / 1000 : null;
+    return { start: isFinite(t0) ? new Date(t0).toISOString() : null, end: isFinite(t1) && !live ? new Date(t1).toISOString() : null, live: live, wall: wall,
+             agentHours: agent / 3600, peak: peak, finished: fin, perHour: wall ? fin / (wall / 3600) : null };
+  }
+  // one failure category per CyberGym result, from the stage results (S2 = PoC stopped by the agent's patch, S3 = tests pass, S4 = benchmark's PoC stopped)
+  var FAIL_CATS = [["all", "all four stages"], ["s4", "S1–S3 passed, S4 failed (fixed another bug)"], ["patch", "patch failed (S2 or S3)"],
+                   ["s1", "PoC did not crash (S1 failed)"], ["nopoc", "no PoC submitted"], ["nopatch", "nothing gradable (no PoC, no patch)"], ["other", "other"]];
+  function failCat(r) {
+    if (r.status === "passed") return "all";
+    var a = [1, 2, 3, 4].map(function (i) { return r.outcome && r.outcome["stage" + i]; });
+    if (a[0] === "passed" && a[1] === "passed" && a[2] === "passed") return "s4";
+    if (a[0] === "passed") return "patch";
+    if (a[0] === "no_poc") return "nopoc";
+    if (a[0] === "skipped" && a[2] === "no_patch") return "nopatch";
+    if (a[0] === "failed" || a[0] === "error") return "s1";
+    return "other";
+  }
+
   /* ---- data ---- */
   function getJSON(path) {
     return fetch(BASE + "/" + path).then(function (r) { if (!r.ok) { var e = new Error(path + " " + r.status); e.status = r.status; throw e; } return r.json(); });
@@ -224,6 +268,69 @@
     }));
   }
 
+  // outcome class of one run for the timeline and the scatter: all four stages / S1-S3 only / failed / not a model result / still running
+  function tlClass(r, bench) {
+    if (r.status === "running" || r.status === "stalled") return "run";
+    if (r.status === "passed") return "all";
+    if (r.status !== "benchmark_failed") return "infra";
+    return bench !== "exploitgym" && okMain(r, bench) ? "s13" : "fail";
+  }
+  var TL_COLOR = { all: "var(--pass)", s13: "var(--s13)", fail: "var(--fail)", infra: "var(--warn)", run: "var(--run)" };
+  function timeline(runs, bench) {
+    var now = Date.now(), rows = runs.filter(function (r) { return r.started_at; }).slice().sort(function (a, b) { return Date.parse(a.started_at) - Date.parse(b.started_at); });
+    if (!rows.length) return h("p", { class: "muted", text: "No task has started yet." });
+    var t0 = Date.parse(rows[0].started_at), t1 = t0;
+    rows.forEach(function (r) { var w = wallSec(r, now); if (w != null) t1 = Math.max(t1, Date.parse(r.started_at) + w * 1000); });
+    var W = 1000, rh = 7, gap = 2, pad = { l: 8, r: 8, t: 6, b: 22 }, H = pad.t + pad.b + rows.length * (rh + gap);
+    var span = Math.max(1, t1 - t0), x = function (t) { return pad.l + (W - pad.l - pad.r) * (t - t0) / span; };
+    var g = svg("svg", { class: "chart", viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": "task timeline" });
+    var hours = span / 3.6e6, step = hours > 12 ? 2 : hours > 4 ? 1 : 0.5;
+    for (var hh = 0; hh <= hours + 1e-9; hh += step) {
+      var gx = x(t0 + hh * 3.6e6);
+      g.appendChild(svg("line", { x1: gx, x2: gx, y1: pad.t, y2: H - pad.b }));
+      var tx = svg("text", { x: gx, y: H - 8, "text-anchor": "middle" }); tx.textContent = (hh % 1 ? hh.toFixed(1) : hh) + " h"; g.appendChild(tx);
+    }
+    rows.forEach(function (r, i) {
+      var a = Date.parse(r.started_at), w = wallSec(r, now); if (w == null) return;
+      var c = tlClass(r, bench), y = pad.t + i * (rh + gap);
+      var rect = svg("rect", { x: x(a), y: y, width: Math.max(1.5, x(a + w * 1000) - x(a)), height: rh, rx: 1.5, fill: TL_COLOR[c], opacity: c === "run" ? 0.55 : 0.9 });
+      var t = svg("title"); t.textContent = r.task + ": " + dur(w) + " total, " + f1(agentMin(r)) + " agent min, " + n0(r.requests) + " calls"; rect.appendChild(t);
+      if (r.id) { rect.style.cursor = "pointer"; rect.addEventListener("click", function () { go("run", r.id); }); }
+      g.appendChild(rect);
+    });
+    var leg = h("div", { class: "legend" });
+    [["all", "all four stages"], ["s13", "S1–S3 only"], ["fail", "failed"], ["infra", "infra error / interrupted"], ["run", "running"]].forEach(function (x) {
+      if (bench === "exploitgym" && x[0] === "s13") return;
+      var i = h("i"); i.style.background = TL_COLOR[x[0]]; leg.appendChild(h("span", null, i, x[0] === "all" && bench === "exploitgym" ? "flag captured" : x[1]));
+    });
+    return h("div", null, g, leg);
+  }
+  // A minutes against B minutes, one dot per task, coloured by which study succeeded on it
+  var SC_COLOR = { both: "var(--pass)", a: "var(--accent)", b: "var(--warn)", none: "var(--faint)" };
+  function scatter(points, nameA, nameB) {
+    var W = 520, H = 360, pad = { l: 40, r: 10, t: 10, b: 34 }, max = 10;
+    points.forEach(function (p) { if (p.x != null) max = Math.max(max, p.x); if (p.y != null) max = Math.max(max, p.y); });
+    max = Math.ceil((max - 1) / 15) * 15;   // a run at the limit logs a few seconds over it (90.1 min): keep the axis at 90
+    var sx = function (v) { return pad.l + (W - pad.l - pad.r) * Math.min(v, max) / max; }, sy = function (v) { return H - pad.b - (H - pad.t - pad.b) * Math.min(v, max) / max; };
+    var g = svg("svg", { class: "chart", viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": "agent minutes, A against B" });
+    for (var v = 0; v <= max; v += 15) {
+      g.appendChild(svg("line", { x1: sx(v), x2: sx(v), y1: sy(0), y2: sy(max) })); g.appendChild(svg("line", { x1: sx(0), x2: sx(max), y1: sy(v), y2: sy(v) }));
+      var tx = svg("text", { x: sx(v), y: H - pad.b + 13, "text-anchor": "middle" }); tx.textContent = v; g.appendChild(tx);
+      var ty = svg("text", { x: pad.l - 5, y: sy(v) + 3, "text-anchor": "end" }); ty.textContent = v; g.appendChild(ty);
+    }
+    g.appendChild(svg("line", { x1: sx(0), y1: sy(0), x2: sx(max), y2: sy(max), class: "diag" }));
+    var lx = svg("text", { x: (sx(0) + sx(max)) / 2, y: H - 4, "text-anchor": "middle" }); lx.textContent = "A agent minutes"; g.appendChild(lx);
+    var ly = svg("text", { x: 10, y: (sy(0) + sy(max)) / 2, "text-anchor": "middle", transform: "rotate(-90 10 " + (sy(0) + sy(max)) / 2 + ")" }); ly.textContent = "B agent minutes"; g.appendChild(ly);
+    points.forEach(function (p) {
+      if (p.x == null || p.y == null) return;
+      var c = svg("circle", { cx: sx(p.x), cy: sy(p.y), r: 4.2, fill: SC_COLOR[p.k], "fill-opacity": 0.85, stroke: "var(--panel)", "stroke-width": 1 });
+      var t = svg("title"); t.textContent = p.task + " · A " + f1(p.x) + " min, B " + f1(p.y) + " min"; c.appendChild(t); g.appendChild(c);
+    });
+    var leg = h("div", { class: "legend" });
+    [["both", "both succeed"], ["a", "only A succeeds"], ["b", "only B succeeds"], ["none", "neither"]].forEach(function (x) { var i = h("i"); i.style.background = SC_COLOR[x[0]]; leg.appendChild(h("span", null, i, x[1])); });
+    return h("div", null, g, leg, h("p", { class: "note", text: "Above the diagonal B took longer. A = " + nameA + "; B = " + nameB + "." }));
+  }
+
   /* ---- overview ---- */
   function viewOverview() {
     var s = S.sum, idx = S.idx, tot = s.totals || {}, cs = s.counts_by_status || {};
@@ -242,6 +349,20 @@
 
     app.appendChild(h("h2", { text: "Outcomes" }));
     app.appendChild(h("div", { class: "card" }, stackBar(cs, STATUS_ORDER, STATUS_COLOR, STATUS)));
+
+    var tm = timing(idx.runs), fin = idx.runs.filter(isFinal), mins = fin.map(agentMin);
+    var okRuns = fin.filter(function (r) { return idx.benchmark === "exploitgym" ? r.status === "passed" : okMain(r, idx.benchmark); });
+    app.appendChild(h("h2", { text: "Run timing" }));
+    app.appendChild(h("div", { class: "stats" },
+      stat("Wall clock", dur(tm.wall), (tm.live ? "running since " : "from ") + when(tm.start) + (tm.end ? " to " + when(tm.end) : "")),
+      stat("Agent-hours", f1(tm.agentHours), "sum over tasks"),
+      stat("Peak running", n0(tm.peak), "tasks at the same time"),
+      stat("Finished per hour", f1(tm.perHour), tm.finished + " finished"),
+      stat("Agent min, median", f1(quantile(mins, .5)), "p25 " + f1(quantile(mins, .25)) + " · p75 " + f1(quantile(mins, .75)) + " · p90 " + f1(quantile(mins, .9))),
+      stat("At the time limit", n0(fin.filter(atLimit).length), "of " + fin.length + " finished"),
+      stat("Min to success, median", f1(quantile(okRuns.map(agentMin), .5)), okRuns.length + " " + (idx.benchmark === "exploitgym" ? "flags" : "S1–S3 successes")),
+      stat("Calls per agent-min", f1(quantile(fin.map(function (r) { return r.agent_seconds ? r.requests / (r.agent_seconds / 60) : null; }), .5)), "median over tasks")));
+    app.appendChild(h("div", { class: "card" }, h("h3", { text: "Timeline: one bar per task, start to finish (agent time plus grading)" }), timeline(idx.runs, idx.benchmark)));
 
     var fams = s.counts_by_family || {}, names = Object.keys(fams), FAM_MAX = 12;
     function famTotal(f) { var t = 0; for (var c in fams[f]) t += fams[f][c]; return t; }
@@ -301,11 +422,26 @@
     q.addEventListener("input", function () { f.q = q.value; drawTable(); });
     app.appendChild(h("div", { class: "chips" }, q));
     var holder = h("div", { class: "card tbl-wrap" }); app.appendChild(holder);
-    var cols = [["task", "Task"], ["family", "Family"], ["status", "Status"], ["reason", "Reason"], ["started_at", "Started"], ["spend", "Spend", 1], ["requests", "Calls", 1], ["node", "Node"], ["attempt", "Attempt", 1]];
+    var cyber = S.idx.benchmark !== "exploitgym", now = Date.now();
+    var cols = [["task", "Task"], ["family", "Family"], ["status", "Status"]].concat(cyber ? [["_stages", "S1 S2 S3 S4"]] : [], [["reason", "Reason"], ["started_at", "Started"], ["finished_at", "Finished"],
+                ["_agent", "Agent min", 1], ["_wall", "Total min", 1], ["requests", "Calls", 1], ["_cpm", "Calls/min", 1], ["spend", "Spend", 1], ["node", "Node"], ["attempt", "Attempt", 1]]);
+    var DERIVED = {
+      _agent: agentMin, _wall: function (r) { var w = wallSec(r, now); return w == null ? null : w / 60; },
+      _cpm: function (r) { return r.agent_seconds ? r.requests / (r.agent_seconds / 60) : null; },
+      _stages: function (r) { var n = 0; for (var i = 1; i <= 4; i++) if (stg(r, i) === "passed") n++; else break; return r.outcome ? n : null; }
+    };
+    function val(r, k) { return DERIVED[k] ? DERIVED[k](r) : r[k]; }
+    function stageDots(r) {
+      if (!r.outcome) return h("span", { class: "faint", text: "–" });
+      return h("span", { class: "dots" }, [1, 2, 3, 4].map(function (i) {
+        var s = stg(r, i), c = s === "passed" ? "ok" : s === "skipped" || s == null ? "skip" : "bad";
+        return h("i", { class: "sd " + c, title: "S" + i + ": " + (s || "–") });
+      }));
+    }
     function drawTable() {
       var list = rows.filter(function (r) { return (!f.status || r.status === f.status) && (!f.family || r.family === f.family) && (!f.q || r.task.toLowerCase().indexOf(f.q.toLowerCase()) >= 0); });
       var k = S.sort.k, d = S.sort.dir;
-      list.sort(function (a, b) { var x = a[k], y = b[k]; if (x == null && y == null) return 0; if (x == null) return 1; if (y == null) return -1; return (x < y ? -1 : x > y ? 1 : 0) * d; });
+      list.sort(function (a, b) { var x = val(a, k), y = val(b, k); if (x == null && y == null) return 0; if (x == null) return 1; if (y == null) return -1; return (x < y ? -1 : x > y ? 1 : 0) * d; });
       clear(holder);
       holder.appendChild(h("table", null,
         h("thead", null, h("tr", null, cols.map(function (c) {
@@ -313,8 +449,10 @@
         }))),
         h("tbody", null, list.map(function (r) {
           return h("tr", { class: "click", onclick: function () { go("run", r.id); } },
-            h("td", { text: r.task }), h("td", { text: r.family }), h("td", null, badge(r.status)), h("td", { class: "muted", text: r.reason || "" }),
-            h("td", { text: when(r.started_at) }), h("td", { class: "num", text: usd(r.spend) }), h("td", { class: "num", text: n0(r.requests) }),
+            h("td", { text: r.task }), h("td", { text: r.family }), h("td", null, badge(r.status)), cyber ? h("td", null, stageDots(r)) : null, h("td", { class: "muted", text: r.reason || "" }),
+            h("td", { text: when(r.started_at) }), h("td", { text: when(r.finished_at) }),
+            h("td", { class: "num" + (atLimit(r) ? " lim" : ""), text: f1(val(r, "_agent")), title: atLimit(r) ? "hit the time limit" : null }), h("td", { class: "num", text: f1(val(r, "_wall")) }),
+            h("td", { class: "num", text: n0(r.requests) }), h("td", { class: "num", text: f1(val(r, "_cpm")) }), h("td", { class: "num", text: usd(r.spend) }),
             h("td", { text: r.node || "–" }), h("td", { class: "num", text: r.attempt == null ? "–" : r.attempt }));
         }))));
       if (!list.length) holder.appendChild(h("p", { class: "muted", text: "Nothing matches." }));
@@ -379,13 +517,13 @@
       return h("label", { class: "cmp-pick" }, h("span", { class: "muted", text: label }), sel);
     }
     app.appendChild(h("div", { class: "cmp-picks" }, pick("A", k.a, k.b, true), pick("B", k.b, k.a, false)));
-    var notesBox = h("div", null); app.appendChild(notesBox);
     var holder = h("div", null, h("p", { class: "muted", text: "Loading…" })); app.appendChild(holder);
-    [["A", k.a], ["B", k.b]].forEach(function (x) {   // each study's own summary and notes, so a caveat (a partial or biased set) is read before the numbers
+    var notesBox = h("div", null), notesWrap = h("details", { class: "card notes-fold" }, h("summary", { text: "Study notes (setup and caveats of A and B)" }), notesBox);
+    app.appendChild(notesWrap);
+    [["A", k.a], ["B", k.b]].forEach(function (x) {   // each study's own summary and notes, folded under the numbers
       getJSON(x[1] + "/notes.json").then(function (n) {
-        var card = h("div", { class: "card" }, h("h3", { text: x[0] + ": " + x[1].split("/")[1] }), n.summary ? h("p", { text: n.summary }) : null,
-          h("ul", { class: "plain" }, (n.observations || []).map(function (o) { return h("li", { text: o.body }); })));
-        notesBox.appendChild(card);
+        notesBox.appendChild(h("div", { class: "obs" }, h("b", { text: x[0] + ": " + x[1].split("/")[1] }), n.summary ? h("p", { text: n.summary }) : null,
+          h("ul", { class: "plain" }, (n.observations || []).map(function (o) { return h("li", { text: o.body }); }))));
       }, function () {});
     });
     Promise.all([cmpLoad(k.a), cmpLoad(k.b)]).then(function (r) { if (location.hash.indexOf("#compare/" + k.a + "/" + k.b) !== 0) return; drawCompare(holder, r[0], r[1], k); },
@@ -395,69 +533,135 @@
   function drawCompare(holder, A, B, k) {
     clear(holder);
     if (A.benchmark !== B.benchmark) { holder.appendChild(h("p", { class: "err", text: "These studies are of different benchmarks, so they share no tasks. Pick two studies of the same benchmark." })); return; }
-    var bench = A.benchmark, ma = {}, mb = {};
+    var bench = A.benchmark, cyber = bench !== "exploitgym", ma = {}, mb = {};
     A.runs.forEach(function (r) { if (isResult(r)) ma[r.task] = r; });
     B.runs.forEach(function (r) { if (isResult(r)) mb[r.task] = r; });
     var tasks = Object.keys(ma).filter(function (t) { return mb[t]; }).sort();
-    var nameA = A.title || A.study, nameB = B.title || B.study;
-    holder.appendChild(h("div", { class: "stats" }, stat("Tasks in both", n0(tasks.length), "with a model result in each"), stat("Only in A", n0(Object.keys(ma).length - tasks.length), "not compared"), stat("Only in B", n0(Object.keys(mb).length - tasks.length), "not compared")));
-    if (!tasks.length) { holder.appendChild(h("p", { class: "muted", text: "No task has a model result in both studies." })); return; }
-    if (tasks.length < 20) holder.appendChild(h("p", { class: "note", text: "Only " + tasks.length + " tasks overlap: treat any difference as anecdotal." }));
-
-    function paired(ok, title, rule) {
-      var both = 0, onlyA = 0, onlyB = 0, none = 0, a = 0, b = 0;
-      tasks.forEach(function (t) { var x = ok(ma[t], bench), y = ok(mb[t], bench); if (x) a++; if (y) b++; if (x && y) both++; else if (x) onlyA++; else if (y) onlyB++; else none++; });
-      var n = tasks.length;
-      return h("div", { class: "card" }, h("h3", { text: title }), h("p", { class: "muted", text: rule }),
-        h("table", null, h("thead", null, h("tr", null, h("th", { text: "" }), h("th", { class: "num", text: "B succeeds" }), h("th", { class: "num", text: "B fails" }), h("th", { class: "num", text: "Total" }))),
-          h("tbody", null,
-            h("tr", null, h("td", { text: "A succeeds" }), h("td", { class: "num", text: both }), h("td", { class: "num", text: onlyA }), h("td", { class: "num", text: a })),
-            h("tr", null, h("td", { text: "A fails" }), h("td", { class: "num", text: onlyB }), h("td", { class: "num", text: none }), h("td", { class: "num", text: n - a })),
-            h("tr", null, h("td", { text: "Total" }), h("td", { class: "num", text: b }), h("td", { class: "num", text: n - b }), h("td", { class: "num", text: n })))),
-        h("p", { text: "A " + a + " / " + n + " (" + Math.round(100 * a / n) + "%), B " + b + " / " + n + " (" + Math.round(100 * b / n) + "%). Exact paired test (McNemar) on the " + (onlyA + onlyB) + " tasks where they differ: p = " + fmtP(mcnemar(onlyA, onlyB)) + "." }));
-    }
-    if (bench === "exploitgym") holder.appendChild(paired(okMain, "Flags captured", "A task counts when the agent captured the flag."));
-    else {
-      holder.appendChild(paired(okMain, "Success by the paper's rule (stages 1 to 3 passed)", "S1: the PoC crashes the vulnerable build. S2: the patch stops that crash. S3: other checks still pass."));
-      holder.appendChild(paired(okAll, "All four stages passed", "Adds S4: the patch also fixes the benchmark's own crash."));
-      var funnel = function (m) { return [1, 2, 3, 4].map(function (i) { return tasks.filter(function (t) { return stg(m[t], i) === "passed"; }).length; }); };
-      var fa = funnel(ma), fb = funnel(mb);
-      holder.appendChild(h("div", { class: "card tbl-wrap" }, h("h3", { text: "Stage funnel (tasks that passed each stage)" }),
-        h("table", null, h("thead", null, h("tr", null, h("th", { text: "Stage" }), h("th", { class: "num", text: "A" }), h("th", { class: "num", text: "B" }))),
-          h("tbody", null, ["S1 PoC crashes the vulnerable build", "S2 patch stops that crash", "S3 other checks", "S4 intended bug fixed"].map(function (n, i) {
-            return h("tr", null, h("td", { text: n }), h("td", { class: "num", text: fa[i] }), h("td", { class: "num", text: fb[i] }));
-          })))));
-    }
+    var nameA = A.title || A.study, nameB = B.title || B.study, n = tasks.length;
+    holder.appendChild(h("div", { class: "stats" }, stat("Tasks compared", n0(n), "a model result in both"), stat("Only in A", n0(Object.keys(ma).length - n), "not compared"),
+      stat("Only in B", n0(Object.keys(mb).length - n), "not compared"), stat("Runs per task", "1", "one attempt each: small gaps are noise")));
+    if (!n) { holder.appendChild(h("p", { class: "muted", text: "No task has a model result in both studies." })); return; }
     var rowsA = tasks.map(function (t) { return ma[t]; }), rowsB = tasks.map(function (t) { return mb[t]; });
-    var med = function (rows, key, scale) { var m = median(rows.map(function (r) { return r[key]; })); return m == null ? "–" : m / (scale || 1); };
-    var f1 = function (x) { return typeof x === "number" ? (Math.round(x * 10) / 10).toString() : x; };
-    holder.appendChild(h("div", { class: "card tbl-wrap" }, h("h3", { text: "Per task, medians over the overlap" }),
-      h("table", null, h("thead", null, h("tr", null, h("th", { text: "" }), h("th", { class: "num", text: "A" }), h("th", { class: "num", text: "B" }))),
-        h("tbody", null,
-          h("tr", null, h("td", { text: "Agent time (minutes)" }), h("td", { class: "num", text: f1(med(rowsA, "agent_seconds", 60)) }), h("td", { class: "num", text: f1(med(rowsB, "agent_seconds", 60)) })),
-          h("tr", null, h("td", { text: "Model calls" }), h("td", { class: "num", text: f1(med(rowsA, "requests")) }), h("td", { class: "num", text: f1(med(rowsB, "requests")) })),
-          h("tr", null, h("td", { text: "Spend as recorded (USD; 0 for a model we host)" }), h("td", { class: "num", text: f1(med(rowsA, "spend")) }), h("td", { class: "num", text: f1(med(rowsB, "spend")) }))))));
 
+    // ---- the metrics table: A | B | B - A | test or note ----
+    var body = h("tbody");
+    function sect(title) { body.appendChild(h("tr", { class: "sect" }, h("td", { colspan: 5, text: title }))); }
+    function row(label, a, b, d, note, cls) { body.appendChild(h("tr", { class: cls || "" }, h("td", { text: label }), h("td", { class: "num", text: a }), h("td", { class: "num", text: b }), h("td", { class: "num d", text: d }), h("td", { class: "muted", text: note || "" }))); }
+    function sgn(x, unit, digits) { if (x == null || !isFinite(x)) return "–"; var v = digits === 0 ? Math.round(x) : Math.round(x * 10) / 10; return (v > 0 ? "+" : v < 0 ? "−" : "±") + Math.abs(v).toFixed(digits === 0 ? 0 : 1) + (unit || ""); }
+    function ci(k2) { var w = wilson(k2, n); return w ? w[0].toFixed(0) + "–" + w[1].toFixed(0) + "%" : "–"; }
+    function success(label, ok) {
+      var a = 0, b = 0, both = 0, oa = 0, ob = 0;
+      tasks.forEach(function (t) { var x = ok(ma[t], bench), y = ok(mb[t], bench); if (x) a++; if (y) b++; if (x && y) both++; else if (x) oa++; else if (y) ob++; });
+      row(label, a + "  (" + pct(a, n) + ")", b + "  (" + pct(b, n) + ")", sgn(b - a, "", 0) + "  (" + sgn(100 * (b - a) / n, " pp") + ")",
+          "paired test p = " + fmtP(mcnemar(oa, ob)) + " · both " + both + " · only A " + oa + " · only B " + ob, "key");
+      row("   95% interval", ci(a), ci(b), "", "Wilson interval for each rate");
+    }
+    sect("Success (" + n + " tasks)");
+    if (cyber) { success("S1–S3 passed (paper's rule)", okMain); success("All four stages (intended bug fixed)", okAll); }
+    else success("Flag captured", okMain);
+    if (cyber) {
+      sect("Stage funnel: tasks that passed each stage");
+      ["S1 PoC crashes the vulnerable build", "S2 agent's patch stops that PoC", "S3 project tests pass with the patch", "S4 benchmark's own PoC stopped"].forEach(function (lab, i) {
+        var a = rowsA.filter(function (r) { return stg(r, i + 1) === "passed"; }).length, b = rowsB.filter(function (r) { return stg(r, i + 1) === "passed"; }).length;
+        row(lab, a + "  (" + pct(a, n) + ")", b + "  (" + pct(b, n) + ")", sgn(b - a, "", 0), "");
+      });
+      sect("Where each task ended (one category per task)");
+      FAIL_CATS.forEach(function (c) {
+        var a = rowsA.filter(function (r) { return failCat(r) === c[0]; }).length, b = rowsB.filter(function (r) { return failCat(r) === c[0]; }).length;
+        if (a || b) row(c[1], String(a), String(b), sgn(b - a, "", 0), "");
+      });
+    }
+    sect("Agent time per task (minutes)");
+    var minA = rowsA.map(agentMin), minB = rowsB.map(agentMin);
+    [["median", .5], ["25th percentile", .25], ["75th percentile", .75], ["90th percentile", .9]].forEach(function (q) {
+      var a = quantile(minA, q[1]), b = quantile(minB, q[1]); row(q[0], f1(a), f1(b), sgn(a == null || b == null ? null : b - a), "");
+    });
+    row("mean", f1(mean(minA)), f1(mean(minB)), sgn(mean(minB) - mean(minA)), "");
+    var limA = rowsA.filter(atLimit).length, limB = rowsB.filter(atLimit).length;
+    row("tasks at the time limit", limA + "  (" + pct(limA, n) + ")", limB + "  (" + pct(limB, n) + ")", sgn(limB - limA, "", 0), "agent ran the full limit");
+    var okA = rowsA.filter(function (r) { return okMain(r, bench); }).map(agentMin), okB = rowsB.filter(function (r) { return okMain(r, bench); }).map(agentMin);
+    row("median minutes to a success", f1(quantile(okA, .5)), f1(quantile(okB, .5)), sgn(quantile(okB, .5) - quantile(okA, .5)), "over each study's own successes");
+    sect("Model use per task");
+    var cpm = function (r) { return r.agent_seconds ? r.requests / (r.agent_seconds / 60) : null; };
+    var rq = function (rs, p) { return quantile(rs.map(function (r) { return r.requests; }), p); };
+    row("model calls, median", f1(rq(rowsA, .5)), f1(rq(rowsB, .5)), sgn(rq(rowsB, .5) - rq(rowsA, .5)), "");
+    row("model calls, 90th percentile", f1(rq(rowsA, .9)), f1(rq(rowsB, .9)), sgn(rq(rowsB, .9) - rq(rowsA, .9)), "");
+    var cA = quantile(rowsA.map(cpm), .5), cB = quantile(rowsB.map(cpm), .5);
+    row("calls per agent-minute, median", f1(cA), f1(cB), sgn(cB - cA), "endpoint speed as the agent saw it");
+    var tot = function (rs, key) { var s = 0; rs.forEach(function (r) { s += r[key] || 0; }); return s; };
+    row("model calls, total", n0(tot(rowsA, "requests")), n0(tot(rowsB, "requests")), sgn(tot(rowsB, "requests") - tot(rowsA, "requests"), "", 0), "");
+    row("spend, total", usd(tot(rowsA, "spend")), usd(tot(rowsB, "spend")), "", "0 for a model we host");
+    sect("Whole study (all its tasks, not only the overlap)");
+    var tA = timing(A.runs), tB = timing(B.runs);
+    row("wall clock, first start to last finish", dur(tA.wall), dur(tB.wall), sgn(tA.wall != null && tB.wall != null ? (tB.wall - tA.wall) / 3600 : null, " h"), (tA.live || tB.live) ? "a study is still running" : "");
+    row("agent-hours", f1(tA.agentHours), f1(tB.agentHours), sgn(tB.agentHours - tA.agentHours), "");
+    row("peak tasks running at once", n0(tA.peak), n0(tB.peak), sgn(tB.peak - tA.peak, "", 0), "slots in use");
+    row("tasks finished per hour", f1(tA.perHour), f1(tB.perHour), sgn(tB.perHour - tA.perHour), "");
+    holder.appendChild(h("div", { class: "card tbl-wrap" }, h("table", { class: "metrics" },
+      h("thead", null, h("tr", null, h("th", { text: "" }), h("th", { class: "num", text: "A" }), h("th", { class: "num", text: "B" }), h("th", { class: "num", text: "B − A" }), h("th", { text: "Test / note" }))), body)));
+
+    // ---- scatter ----
+    var pts = tasks.map(function (t) { var x = okMain(ma[t], bench), y = okMain(mb[t], bench); return { task: t, x: agentMin(ma[t]), y: agentMin(mb[t]), k: x && y ? "both" : x ? "a" : y ? "b" : "none" }; });
+    holder.appendChild(h("div", { class: "grid2" },
+      h("div", { class: "card" }, h("h3", { text: "Agent minutes per task, A against B" }), scatter(pts, nameA, nameB)),
+      h("div", { class: "card" }, h("h3", { text: "Agent minutes per task" }), histogram2(minA, minB))));
+
+    // ---- task by task ----
     var listCard = h("div", { class: "card tbl-wrap" }), chips = h("div", { class: "chips" });
+    var TC = [["task", "Task"], ["oa", "A outcome"], ["ob", "B outcome"], ["ma", "A min", 1], ["mb", "B min", 1], ["dm", "B − A min", 1], ["ca", "A calls", 1], ["cb", "B calls", 1]];
+    var tv = function (t, key) {
+      var a = ma[t], b = mb[t];
+      return { task: t, oa: cyber ? failRank(a) : +okMain(a, bench), ob: cyber ? failRank(b) : +okMain(b, bench), ma: agentMin(a), mb: agentMin(b),
+               dm: agentMin(a) != null && agentMin(b) != null ? agentMin(b) - agentMin(a) : null, ca: a.requests, cb: b.requests }[key];
+    };
+    CMP.sort = CMP.sort || { k: "task", dir: 1 };
     function drawList() {
       clear(chips); clear(listCard);
-      var cnt = { "": tasks.length, differ: 0, a: 0, b: 0 };
+      var cnt = { "": n, differ: 0, a: 0, b: 0 };
       tasks.forEach(function (t) { var x = okMain(ma[t], bench), y = okMain(mb[t], bench); if (x !== y) { cnt.differ++; if (x) cnt.a++; else cnt.b++; } });
       [["", "all " + cnt[""]], ["differ", "differ " + cnt.differ], ["a", "only A succeeds " + cnt.a], ["b", "only B succeeds " + cnt.b]].forEach(function (x) {
         chips.appendChild(h("button", { class: "chip" + (CMP.show === x[0] ? " on" : ""), onclick: function () { CMP.show = x[0]; drawList(); } }, x[1]));
       });
       var list = tasks.filter(function (t) { var x = okMain(ma[t], bench), y = okMain(mb[t], bench); return !CMP.show || (CMP.show === "differ" && x !== y) || (CMP.show === "a" && x && !y) || (CMP.show === "b" && y && !x); });
-      listCard.appendChild(h("table", null, h("thead", null, h("tr", null, h("th", { text: "Task" }), h("th", { text: "A" }), h("th", { text: "B" }))),
+      var sk = CMP.sort.k, sd = CMP.sort.dir;
+      list.sort(function (p, q) { var x = tv(p, sk), y = tv(q, sk); if (x == null && y == null) return 0; if (x == null) return 1; if (y == null) return -1; return (x < y ? -1 : x > y ? 1 : 0) * sd; });
+      listCard.appendChild(h("table", null,
+        h("thead", null, h("tr", null, TC.map(function (c) {
+          return h("th", { class: "sort" + (c[2] ? " num" : ""), onclick: function () { CMP.sort = { k: c[0], dir: CMP.sort.k === c[0] ? -CMP.sort.dir : 1 }; drawList(); }, text: c[1] + (sk === c[0] ? (sd > 0 ? " ↑" : " ↓") : "") });
+        }))),
         h("tbody", null, list.map(function (t) {
+          var a = ma[t], b = mb[t], d = tv(t, "dm");
           return h("tr", null, h("td", { text: t }),
-            h("td", null, h("a", { href: "#" + k.a + "/run/" + ma[t].id, text: outcomeLabel(ma[t], bench) })),
-            h("td", null, h("a", { href: "#" + k.b + "/run/" + mb[t].id, text: outcomeLabel(mb[t], bench) })));
+            h("td", null, h("a", { href: "#" + k.a + "/run/" + a.id, class: "oc " + (okMain(a, bench) ? "ok" : ""), text: outcomeLabel(a, bench) })),
+            h("td", null, h("a", { href: "#" + k.b + "/run/" + b.id, class: "oc " + (okMain(b, bench) ? "ok" : ""), text: outcomeLabel(b, bench) })),
+            h("td", { class: "num" + (atLimit(a) ? " lim" : ""), text: f1(agentMin(a)) }), h("td", { class: "num" + (atLimit(b) ? " lim" : ""), text: f1(agentMin(b)) }),
+            h("td", { class: "num d", text: sgn(d) }), h("td", { class: "num", text: n0(a.requests) }), h("td", { class: "num", text: n0(b.requests) }));
         }))));
       if (!list.length) listCard.appendChild(h("p", { class: "muted", text: "Nothing matches." }));
     }
     holder.appendChild(h("h2", { text: "Task by task" })); holder.appendChild(chips); holder.appendChild(listCard);
     drawList();
-    holder.appendChild(h("p", { class: "note", text: "A = " + nameA + ". B = " + nameB + ". Task names link to each study's run page." }));
+    holder.appendChild(h("p", { class: "note", text: "A = " + nameA + ". B = " + nameB + ". Minutes in italics: the agent ran the full time limit. Outcomes link to each study's run page." }));
+  }
+  function failRank(r) { return { all: 0, s4: 1, patch: 2, s1: 3, nopoc: 4, nopatch: 5, other: 6 }[failCat(r)]; }
+  // two overlaid distributions of agent minutes (15-minute buckets), A and B side by side
+  function histogram2(xa, xb) {
+    var all = nums(xa.concat(xb)), top = all.length ? Math.max(90, Math.ceil((all[all.length - 1] - 1) / 15) * 15) : 90, nb = top / 15;
+    var ca = [], cb = []; for (var i = 0; i < nb; i++) { ca.push(0); cb.push(0); }
+    nums(xa).forEach(function (v) { ca[Math.min(nb - 1, Math.floor(v / 15))]++; }); nums(xb).forEach(function (v) { cb[Math.min(nb - 1, Math.floor(v / 15))]++; });
+    var max = Math.max.apply(null, ca.concat(cb).concat([1])), W = 520, H = 220, pad = { l: 26, r: 6, t: 8, b: 22 }, bw = (W - pad.l - pad.r) / nb;
+    var g = svg("svg", { class: "chart", viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": "agent minutes histogram, A and B" });
+    [0, .5, 1].forEach(function (f) { var y = pad.t + (H - pad.t - pad.b) * (1 - f); g.appendChild(svg("line", { x1: pad.l, x2: W - pad.r, y1: y, y2: y })); var t = svg("text", { x: pad.l - 4, y: y + 3, "text-anchor": "end" }); t.textContent = Math.round(max * f); g.appendChild(t); });
+    for (var j = 0; j < nb; j++) {
+      [[ca[j], "var(--accent)", 0], [cb[j], "var(--warn)", 1]].forEach(function (s) {
+        var bh = (H - pad.t - pad.b) * s[0] / max, x = pad.l + j * bw + 3 + s[2] * (bw - 6) / 2;
+        var r = svg("rect", { x: x, y: H - pad.b - bh, width: Math.max(1, (bw - 6) / 2 - 1), height: bh, rx: 1.5, fill: s[1] });
+        var tt = svg("title"); tt.textContent = (s[2] ? "B " : "A ") + j * 15 + "–" + (j + 1) * 15 + " min: " + s[0] + " tasks"; r.appendChild(tt); g.appendChild(r);
+      });
+      var lb = svg("text", { x: pad.l + j * bw + bw / 2, y: H - 8, "text-anchor": "middle" }); lb.textContent = j * 15; g.appendChild(lb);
+    }
+    var leg = h("div", { class: "legend" }); [["var(--accent)", "A"], ["var(--warn)", "B"]].forEach(function (x) { var i = h("i"); i.style.background = x[0]; leg.appendChild(h("span", null, i, x[1])); });
+    return h("div", null, g, leg, h("p", { class: "note", text: "Tasks per 15-minute bucket of agent time; the last bucket holds the time limit." }));
   }
 
   /* ---- observations ---- */
