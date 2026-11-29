@@ -101,10 +101,12 @@
       agent += r.agent_seconds || 0;
     });
     ev.sort(function (x, y) { return x[0] - y[0] || x[1] - y[1]; });
-    var cur = 0, peak = 0; ev.forEach(function (e) { cur += e[1]; if (cur > peak) peak = cur; });
-    var fin = runs.filter(isFinal).length, wall = isFinite(t0) && isFinite(t1) ? (t1 - t0) / 1000 : null;
-    return { start: isFinite(t0) ? new Date(t0).toISOString() : null, end: isFinite(t1) && !live ? new Date(t1).toISOString() : null, live: live, wall: wall,
-             agentHours: agent / 3600, peak: peak, finished: fin, perHour: wall ? fin / (wall / 3600) : null };
+    // active time = while at least one task was running, so tasks rerun later (after an outage) read as a continuation, not as a long gap
+    var cur = 0, peak = 0, active = 0, since = null;
+    ev.forEach(function (e) { if (cur === 0 && e[1] > 0) since = e[0]; cur += e[1]; if (cur > peak) peak = cur; if (cur === 0 && since != null) { active += e[0] - since; since = null; } });
+    var fin = runs.filter(isFinal).length, span = isFinite(t0) && isFinite(t1) ? (t1 - t0) / 1000 : null, wall = ev.length ? active / 1000 : null;
+    return { start: isFinite(t0) ? new Date(t0).toISOString() : null, end: isFinite(t1) && !live ? new Date(t1).toISOString() : null, live: live, wall: wall, span: span,
+             paused: span != null && wall != null && span - wall > 600, agentHours: agent / 3600, peak: peak, finished: fin, perHour: wall ? fin / (wall / 3600) : null };
   }
   // one failure category per CyberGym result, from the stage results (S2 = PoC stopped by the agent's patch, S3 = tests pass, S4 = benchmark's PoC stopped)
   var FAIL_CATS = [["all", "all four stages"], ["s4", "S1–S3 passed, S4 failed (fixed another bug)"], ["patch", "patch failed (S2 or S3)"],
@@ -354,7 +356,7 @@
     var okRuns = fin.filter(function (r) { return idx.benchmark === "exploitgym" ? r.status === "passed" : okMain(r, idx.benchmark); });
     app.appendChild(h("h2", { text: "Run timing" }));
     app.appendChild(h("div", { class: "stats" },
-      stat("Wall clock", dur(tm.wall), (tm.live ? "running since " : "from ") + when(tm.start) + (tm.end ? " to " + when(tm.end) : "")),
+      stat("Wall clock (active)", dur(tm.wall), (tm.paused ? "paused for " + dur(tm.span - tm.wall) + "; " : "") + (tm.live ? "running since " : "from ") + when(tm.start) + (tm.end ? " to " + when(tm.end) : "")),
       stat("Agent-hours", f1(tm.agentHours), "sum over tasks"),
       stat("Peak running", n0(tm.peak), "tasks at the same time"),
       stat("Finished per hour", f1(tm.perHour), tm.finished + " finished"),
@@ -593,7 +595,8 @@
     row("spend, total", usd(tot(rowsA, "spend")), usd(tot(rowsB, "spend")), "", "0 for a model we host");
     sect("Whole study (all its tasks, not only the overlap)");
     var tA = timing(A.runs), tB = timing(B.runs);
-    row("wall clock, first start to last finish", dur(tA.wall), dur(tB.wall), sgn(tA.wall != null && tB.wall != null ? (tB.wall - tA.wall) / 3600 : null, " h"), (tA.live || tB.live) ? "a study is still running" : "");
+    row("wall clock while tasks ran", dur(tA.wall), dur(tB.wall), sgn(tA.wall != null && tB.wall != null ? (tB.wall - tA.wall) / 3600 : null, " h"), (tA.live || tB.live) ? "a study is still running" : "gaps with no task running are left out (tasks rerun later count as a continuation)");
+    if (tA.paused || tB.paused) row("   first start to last finish", dur(tA.span), dur(tB.span), "", "includes the pause");
     row("agent-hours", f1(tA.agentHours), f1(tB.agentHours), sgn(tB.agentHours - tA.agentHours), "");
     row("peak tasks running at once", n0(tA.peak), n0(tB.peak), sgn(tB.peak - tA.peak, "", 0), "slots in use");
     row("tasks finished per hour", f1(tA.perHour), f1(tB.perHour), sgn(tB.perHour - tA.perHour), "");
