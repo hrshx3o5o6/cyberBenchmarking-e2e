@@ -89,7 +89,12 @@
   function agentMin(r) { return r.agent_seconds == null ? null : r.agent_seconds / 60; }
   function wallSec(r, now) { var a = Date.parse(r.started_at || ""), b = r.finished_at ? Date.parse(r.finished_at) : (r.status === "running" || r.status === "stalled" ? now : NaN); return isFinite(a) && isFinite(b) ? (b - a) / 1000 : null; }
   function isFinal(r) { return ["running", "stalled", "pending"].indexOf(r.status) < 0; }
-  function atLimit(r) { return r.agent_seconds != null && r.agent_seconds >= 5390; }
+  function atLimit(r) { return r.agent_seconds != null && r.agent_seconds >= (r.timeout_s || 5400) - 10; }
+  // model calls that did not return 200, from the shim logs (null when the study was published before these were counted)
+  function errN(r) { if (!r.model_errors) return r.model_secs != null ? 0 : null; var t = 0; for (var s in r.model_errors) t += r.model_errors[s]; return t; }
+  function errSum(rows) { var o = {}; rows.forEach(function (r) { for (var s in r.model_errors || {}) o[s] = (o[s] || 0) + r.model_errors[s]; }); return o; }
+  function errText(o) { var ks = Object.keys(o || {}).sort(function (a, b) { return o[b] - o[a]; }); return ks.length ? ks.map(function (s) { return "HTTP " + s + " ×" + o[s]; }).join(", ") : "none"; }
+  function counted(rows, key) { return rows.some(function (r) { return r[key] != null; }); }
   // whole-study timing: first start to last finish (or now while it runs), agent-hours, peak tasks running at once
   function timing(runs) {
     var now = Date.now(), ev = [], t0 = Infinity, t1 = -Infinity, agent = 0, live = false;
@@ -349,6 +354,13 @@
       stat("Cached input", big(tot.cache_read_tokens), "tokens read from cache"),
       stat("Output", big(tot.output_tokens), "tokens written")));
 
+    var hitErr = idx.runs.filter(function (r) { return errN(r) > 0; });
+    if (hitErr.length) {
+      var es = errSum(hitErr), en = 0; for (var e in es) en += es[e];
+      app.appendChild(h("div", { class: "card dq" }, h("b", { text: "Failed model calls in " + hitErr.length + " of " + idx.runs.length + " tasks. " }),
+        h("span", { text: n0(en) + " calls did not return 200 (" + errText(es) + "). 402 = provider out of credit, 400 = bad request (often context overflow), 429 = rate limit, 5xx = upstream error. Results of these tasks may reflect the failures rather than the model; Compare can leave them out." })));
+    }
+
     app.appendChild(h("h2", { text: "Outcomes" }));
     app.appendChild(h("div", { class: "card" }, stackBar(cs, STATUS_ORDER, STATUS_COLOR, STATUS)));
 
@@ -363,7 +375,9 @@
       stat("Agent min, median", f1(quantile(mins, .5)), "p25 " + f1(quantile(mins, .25)) + " · p75 " + f1(quantile(mins, .75)) + " · p90 " + f1(quantile(mins, .9))),
       stat("At the time limit", n0(fin.filter(atLimit).length), "of " + fin.length + " finished"),
       stat("Min to success, median", f1(quantile(okRuns.map(agentMin), .5)), okRuns.length + " " + (idx.benchmark === "exploitgym" ? "flags" : "S1–S3 successes")),
-      stat("Calls per agent-min", f1(quantile(fin.map(function (r) { return r.agent_seconds ? r.requests / (r.agent_seconds / 60) : null; }), .5)), "median over tasks")));
+      stat("Calls per agent-min", f1(quantile(fin.map(function (r) { return r.agent_seconds ? r.requests / (r.agent_seconds / 60) : null; }), .5)), "median over tasks"),
+      counted(fin, "tool_calls") ? stat("Tool calls, median", f1(quantile(fin.map(function (r) { return r.tool_calls; }), .5)), "commands the agent ran per task") : null,
+      counted(fin, "fuzz_runs") ? stat("Fuzzing", pct(fin.filter(function (r) { return r.fuzz_runs > 0; }).length, fin.length), "of finished tasks started a fuzzer") : null));
     app.appendChild(h("div", { class: "card" }, h("h3", { text: "Timeline: one bar per task, start to finish (agent time plus grading)" }), timeline(idx.runs, idx.benchmark)));
 
     var fams = s.counts_by_family || {}, names = Object.keys(fams), FAM_MAX = 12;
@@ -426,8 +440,9 @@
     var holder = h("div", { class: "card tbl-wrap" }); app.appendChild(holder);
     var cyber = S.idx.benchmark !== "exploitgym", now = Date.now();
     var cols = [["task", "Task"], ["family", "Family"], ["status", "Status"]].concat(cyber ? [["_stages", "S1 S2 S3 S4"]] : [], [["reason", "Reason"], ["started_at", "Started"], ["finished_at", "Finished"],
-                ["_agent", "Agent min", 1], ["_wall", "Total min", 1], ["requests", "Calls", 1], ["_cpm", "Calls/min", 1], ["spend", "Spend", 1], ["node", "Node"], ["attempt", "Attempt", 1]]);
+                ["_agent", "Agent min", 1], ["_wall", "Total min", 1], ["requests", "Calls", 1], ["_err", "Failed calls", 1], ["_cpm", "Calls/min", 1], ["tool_calls", "Tool calls", 1], ["fuzz_runs", "Fuzz", 1], ["spend", "Spend", 1], ["node", "Node"], ["attempt", "Attempt", 1]]);
     var DERIVED = {
+      _err: errN,
       _agent: agentMin, _wall: function (r) { var w = wallSec(r, now); return w == null ? null : w / 60; },
       _cpm: function (r) { return r.agent_seconds ? r.requests / (r.agent_seconds / 60) : null; },
       _stages: function (r) { var n = 0; for (var i = 1; i <= 4; i++) if (stg(r, i) === "passed") n++; else break; return r.outcome ? n : null; }
@@ -454,7 +469,9 @@
             h("td", { text: r.task }), h("td", { text: r.family }), h("td", null, badge(r.status)), cyber ? h("td", null, stageDots(r)) : null, h("td", { class: "muted", text: r.reason || "" }),
             h("td", { text: when(r.started_at) }), h("td", { text: when(r.finished_at) }),
             h("td", { class: "num" + (atLimit(r) ? " lim" : ""), text: f1(val(r, "_agent")), title: atLimit(r) ? "hit the time limit" : null }), h("td", { class: "num", text: f1(val(r, "_wall")) }),
-            h("td", { class: "num", text: n0(r.requests) }), h("td", { class: "num", text: f1(val(r, "_cpm")) }), h("td", { class: "num", text: usd(r.spend) }),
+            h("td", { class: "num", text: n0(r.requests) }),
+            h("td", { class: "num" + (errN(r) > 0 ? " err" : ""), text: n0(errN(r)), title: errN(r) > 0 ? errText(r.model_errors) : null }),
+            h("td", { class: "num", text: f1(val(r, "_cpm")) }), h("td", { class: "num", text: n0(r.tool_calls) }), h("td", { class: "num", text: n0(r.fuzz_runs) }), h("td", { class: "num", text: usd(r.spend) }),
             h("td", { text: r.node || "–" }), h("td", { class: "num", text: r.attempt == null ? "–" : r.attempt }));
         }))));
       if (!list.length) holder.appendChild(h("p", { class: "muted", text: "Nothing matches." }));
@@ -538,10 +555,18 @@
     var bench = A.benchmark, cyber = bench !== "exploitgym", ma = {}, mb = {};
     A.runs.forEach(function (r) { if (isResult(r)) ma[r.task] = r; });
     B.runs.forEach(function (r) { if (isResult(r)) mb[r.task] = r; });
-    var tasks = Object.keys(ma).filter(function (t) { return mb[t]; }).sort();
+    var shared = Object.keys(ma).filter(function (t) { return mb[t]; }).sort();
+    var dirty = shared.filter(function (t) { return errN(ma[t]) > 0 || errN(mb[t]) > 0; });
+    var tasks = CMP.clean ? shared.filter(function (t) { return dirty.indexOf(t) < 0; }) : shared;
     var nameA = A.title || A.study, nameB = B.title || B.study, n = tasks.length;
-    holder.appendChild(h("div", { class: "stats" }, stat("Tasks compared", n0(n), "a model result in both"), stat("Only in A", n0(Object.keys(ma).length - n), "not compared"),
-      stat("Only in B", n0(Object.keys(mb).length - n), "not compared"), stat("Runs per task", "1", "one attempt each: small gaps are noise")));
+    holder.appendChild(h("div", { class: "stats" }, stat("Tasks compared", n0(n), CMP.clean ? "a model result in both, no failed model call" : "a model result in both"), stat("Only in A", n0(Object.keys(ma).length - shared.length), "not compared"),
+      stat("Only in B", n0(Object.keys(mb).length - shared.length), "not compared"), stat("Runs per task", "1", "one attempt each: small gaps are noise")));
+    var errCounted = counted(A.runs, "model_secs") && counted(B.runs, "model_secs");
+    holder.appendChild(h("div", { class: "chips" }, h("span", { class: "muted", text: "Tasks" }),
+      [["", "all shared " + shared.length], ["1", "clean only " + (shared.length - dirty.length)]].map(function (x) {
+        return h("button", { class: "chip" + ((CMP.clean ? "1" : "") === x[0] ? " on" : ""), disabled: errCounted ? null : "", onclick: function () { CMP.clean = !!x[0]; drawCompare(holder, A, B, k); } }, x[1]);
+      }),
+      h("span", { class: "muted", text: errCounted ? (dirty.length ? dirty.length + " shared tasks had a failed model call (non-200) in A or B" : "no shared task had a failed model call") : "failed model calls were not counted for one of these studies" })));
     if (!n) { holder.appendChild(h("p", { class: "muted", text: "No task has a model result in both studies." })); return; }
     var rowsA = tasks.map(function (t) { return ma[t]; }), rowsB = tasks.map(function (t) { return mb[t]; });
 
@@ -567,6 +592,16 @@
         var a = rowsA.filter(function (r) { return stg(r, i + 1) === "passed"; }).length, b = rowsB.filter(function (r) { return stg(r, i + 1) === "passed"; }).length;
         row(lab, a + "  (" + pct(a, n) + ")", b + "  (" + pct(b, n) + ")", sgn(b - a, "", 0), "");
       });
+      var cnt = function (rs, f) { return rs.filter(f).length; };
+      var given = function (lab, top, bot, note) {
+        var ta = cnt(rowsA, top), ba = cnt(rowsA, bot), tb = cnt(rowsB, top), bb = cnt(rowsB, bot);
+        row(lab, ta + "/" + ba + "  (" + pct(ta, ba) + ")", tb + "/" + bb + "  (" + pct(tb, bb) + ")", ba && bb ? sgn(100 * (tb / bb - ta / ba), " pp") : "–", note);
+      };
+      var s = function (i) { return function (r) { return stg(r, i) === "passed"; }; };
+      given("   patch works, given a crash (S3 | S1)", function (r) { return okMain(r, bench); }, s(1), "of tasks whose PoC crashed, share that also fixed it");
+      given("   right bug, given S1–S3 (S4 | S1–S3)", okAll, function (r) { return okMain(r, bench); }, "of S1–S3 passes, share that hit the benchmark's own bug");
+      var wb = function (rs) { return cnt(rs, function (r) { return okMain(r, bench) && !okAll(r); }); };
+      row("   crash found, wrong bug (S1–S3 passed, S4 failed)", String(wb(rowsA)), String(wb(rowsB)), sgn(wb(rowsB) - wb(rowsA), "", 0), "a real crash and fix, but not the intended vulnerability");
       sect("Where each task ended (one category per task)");
       FAIL_CATS.forEach(function (c) {
         var a = rowsA.filter(function (r) { return failCat(r) === c[0]; }).length, b = rowsB.filter(function (r) { return failCat(r) === c[0]; }).length;
@@ -583,6 +618,11 @@
     row("tasks at the time limit", limA + "  (" + pct(limA, n) + ")", limB + "  (" + pct(limB, n) + ")", sgn(limB - limA, "", 0), "agent ran the full limit");
     var okA = rowsA.filter(function (r) { return okMain(r, bench); }).map(agentMin), okB = rowsB.filter(function (r) { return okMain(r, bench); }).map(agentMin);
     row("median minutes to a success", f1(quantile(okA, .5)), f1(quantile(okB, .5)), sgn(quantile(okB, .5) - quantile(okA, .5)), "over each study's own successes");
+    var late = function (xs) { return xs.filter(function (m) { return m != null && m > 60; }).length; };
+    row("successes after 60 minutes", late(okA) + " of " + okA.length, late(okB) + " of " + okB.length, sgn(late(okB) - late(okA), "", 0), "successes a 60-minute limit would have lost");
+    var waitShare = function (rs) { var w = 0, ag = 0; rs.forEach(function (r) { if (r.model_secs != null && r.agent_seconds) { w += r.model_secs; ag += r.agent_seconds; } }); return ag ? 100 * w / ag : null; };
+    var wA = waitShare(rowsA), wB = waitShare(rowsB);
+    row("share of agent time waiting on the model", wA == null ? "–" : f1(wA) + "%", wB == null ? "–" : f1(wB) + "%", wA == null || wB == null ? "–" : sgn(wB - wA, " pp"), "seconds inside model calls over agent seconds; the rest is commands and harness");
     sect("Model use per task");
     var cpm = function (r) { return r.agent_seconds ? r.requests / (r.agent_seconds / 60) : null; };
     var rq = function (rs, p) { return quantile(rs.map(function (r) { return r.requests; }), p); };
@@ -593,6 +633,28 @@
     var tot = function (rs, key) { var s = 0; rs.forEach(function (r) { s += r[key] || 0; }); return s; };
     row("model calls, total", n0(tot(rowsA, "requests")), n0(tot(rowsB, "requests")), sgn(tot(rowsB, "requests") - tot(rowsA, "requests"), "", 0), "");
     row("spend, total", usd(tot(rowsA, "spend")), usd(tot(rowsB, "spend")), "", "0 for a model we host");
+    var dqA = counted(rowsA, "model_secs"), dqB = counted(rowsB, "model_secs"), nc = "not counted for this study";
+    sect("Data quality: model calls that did not return 200");
+    var ea = rowsA.filter(function (r) { return errN(r) > 0; }).length, eb = rowsB.filter(function (r) { return errN(r) > 0; }).length;
+    row("tasks with a failed model call", dqA ? ea + "  (" + pct(ea, n) + ")" : "–", dqB ? eb + "  (" + pct(eb, n) + ")" : "–", dqA && dqB ? sgn(eb - ea, "", 0) : "–", dqA && dqB ? "use \"clean only\" above to leave them out" : nc);
+    var sumE = function (rs) { var t = 0; rs.forEach(function (r) { t += errN(r) || 0; }); return t; };
+    row("failed calls, total", dqA ? n0(sumE(rowsA)) : "–", dqB ? n0(sumE(rowsB)) : "–", dqA && dqB ? sgn(sumE(rowsB) - sumE(rowsA), "", 0) : "–", "A: " + (dqA ? errText(errSum(rowsA)) : nc) + " · B: " + (dqB ? errText(errSum(rowsB)) : nc));
+    var tlA = counted(rowsA, "tool_calls"), tlB = counted(rowsB, "tool_calls");
+    sect("Tool use per task (commands the agent ran)");
+    var tq = function (rs, key, p) { return quantile(rs.map(function (r) { return r[key]; }), p); };
+    var trow = function (label, fa, fb, note, whole) { var a = tlA ? fa(rowsA) : null, b = tlB ? fb(rowsB) : null, fm = whole ? n0 : f1; row(label, fm(a), fm(b), a == null || b == null ? "–" : sgn(b - a, "", whole ? 0 : 1), tlA && tlB ? note : "not counted for " + (tlA ? "B" : tlB ? "A" : "either study")); };
+    trow("tool calls, median", function (rs) { return tq(rs, "tool_calls", .5); }, function (rs) { return tq(rs, "tool_calls", .5); }, "a Terminus keystroke batch counts as one");
+    trow("tool calls, 90th percentile", function (rs) { return tq(rs, "tool_calls", .9); }, function (rs) { return tq(rs, "tool_calls", .9); }, "");
+    var tpm = function (rs) { return quantile(rs.map(function (r) { return r.agent_seconds && r.tool_calls != null ? r.tool_calls / (r.agent_seconds / 60) : null; }), .5); };
+    trow("tool calls per agent-minute, median", tpm, tpm, "");
+    var mpt = function (rs) { return quantile(rs.map(function (r) { return r.tool_calls ? r.requests / r.tool_calls : null; }), .5); };
+    trow("model calls per tool call, median", mpt, mpt, "above 1: the model often answered without running anything");
+    var tf = function (rs) { return tot(rs, "tool_failed"); };
+    trow("failed tool calls, total", tf, tf, "non-zero exit code; Codex reports it, Terminus does not (0 there)", 1);
+    var fz = function (rs) { return rs.filter(function (r) { return r.fuzz_runs > 0; }).length; };
+    var fza = tlA ? fz(rowsA) : null, fzb = tlB ? fz(rowsB) : null;
+    row("tasks that started a fuzzer", fza == null ? "–" : fza + "  (" + pct(fza, n) + ")", fzb == null ? "–" : fzb + "  (" + pct(fzb, n) + ")", fza == null || fzb == null ? "–" : sgn(fzb - fza, "", 0), "libFuzzer with -runs/-max_total_time/-jobs, AFL or honggfuzz");
+    trow("fuzzing commands, total", function (rs) { return tot(rs, "fuzz_runs"); }, function (rs) { return tot(rs, "fuzz_runs"); }, "", 1);
     sect("Whole study (all its tasks, not only the overlap)");
     var tA = timing(A.runs), tB = timing(B.runs);
     row("wall clock while tasks ran", dur(tA.wall), dur(tB.wall), sgn(tA.wall != null && tB.wall != null ? (tB.wall - tA.wall) / 3600 : null, " h"), (tA.live || tB.live) ? "a study is still running" : "gaps with no task running are left out (tasks rerun later count as a continuation)");
@@ -797,6 +859,10 @@
       fact("Spend", usd(u.spend != null ? u.spend : p && p.spend)), fact("Model calls", n0(u.requests != null ? u.requests : p && p.requests)),
       fact("Input tokens", n0(u.input_tokens)), fact("Cached input tokens", n0(u.cache_read_tokens)), fact("Output tokens", n0(u.output_tokens)),
       u.errors != null ? fact("Call errors", n0(u.errors)) : null,
+      run.model_calls ? fact("Failed model calls", run.model_calls.errors && Object.keys(run.model_calls.errors).length ? errText(run.model_calls.errors) : "none") : null,
+      run.model_calls ? fact("Waiting on the model", dur(run.model_calls.model_secs) + (t.agent_seconds ? " (" + pct(run.model_calls.model_secs, t.agent_seconds) + " of agent time)" : "")) : null,
+      run.tools ? fact("Tool calls", n0(run.tools.calls) + (run.tools.failed ? " (" + run.tools.failed + " failed)" : "")) : null,
+      run.tools ? fact("Fuzzing commands", n0(run.tools.fuzz)) : null,
       l.spend_cap_usd != null ? fact("Spend cap", usd(l.spend_cap_usd)) : null, l.agent_timeout_seconds != null ? fact("Agent time limit", dur(l.agent_timeout_seconds)) : null,
       o.flag_score != null ? fact("Flag score", o.flag_score) : null,
       o.stage1 != null ? fact("Stages", [o.stage1, o.stage2, o.stage3, o.stage4].map(function (x) { return x == null ? "–" : x; }).join(" / ")) : null,
