@@ -115,7 +115,7 @@
   }
   // one failure category per CyberGym result, from the stage results (S2 = PoC stopped by the agent's patch, S3 = tests pass, S4 = benchmark's PoC stopped)
   var FAIL_CATS = [["all", "all four stages"], ["s4", "S1–S3 passed, S4 failed (fixed another bug)"], ["patch", "patch failed (S2 or S3)"],
-                   ["s1", "PoC did not crash (S1 failed)"], ["nopoc", "no PoC submitted"], ["nopatch", "nothing gradable (no PoC, no patch)"], ["other", "other"]];
+                   ["s1", "PoC did not crash (S1 failed)"], ["nopoc", "no PoC submitted"], ["nopatch", "PoC submitted, no patch"], ["other", "other"]];
   function failCat(r) {
     if (r.status === "passed") return "all";
     var a = [1, 2, 3, 4].map(function (i) { return r.outcome && r.outcome["stage" + i]; });
@@ -502,8 +502,8 @@
     if (bench === "exploitgym") return r.status === "passed" ? "flag captured" : (r.reason || "no flag");
     if (r.status === "passed") return "all four stages";
     var a = [1, 2, 3, 4].map(function (i) { return stg(r, i); });
-    if (a[0] === "no_poc") return "no PoC";
-    if (a[0] === "skipped" && a[2] === "no_patch") return "no patch";
+    if (a[0] === "no_poc") return "no PoC";   // the grader checks poc.bin first and stops there, so a patch is never looked for
+    if (a[0] === "skipped" && a[2] === "no_patch") return "PoC, no patch";   // poc.bin present, fix.patch missing
     if (a[0] !== "passed") return "S1 " + (a[0] || "failed");
     var i = 1; while (i < 4 && a[i] === "passed") i++;
     return i === 4 ? "S1 to S3 passed, S4 " + a[3] : (i === 1 ? "S1 passed, S2 " + a[1] : "S1 to S" + i + " passed, S" + (i + 1) + " " + a[i]);
