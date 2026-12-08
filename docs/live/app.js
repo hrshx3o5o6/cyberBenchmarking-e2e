@@ -72,7 +72,9 @@
   function ago(iso) { if (!iso) return "–"; var s = (Date.now() - Date.parse(iso)) / 1000; return s < 90 ? Math.round(s) + " s ago" : s < 5400 ? Math.round(s / 60) + " min ago" : (s / 3600).toFixed(1) + " h ago"; }
   function badge(st) { return h("span", { class: "badge s-" + st, text: STATUS[st] || st }); }
   function cap(s) { return s ? s.charAt(0).toUpperCase() + s.slice(1) : s; }
-  function bname(b) { return { exploitgym: "ExploitGym", cybergym: "CyberGym" }[b] || cap(b); }
+  function bname(b) { return { exploitgym: "ExploitGym", cybergym: "CyberGym", secace: "Sec-ACE" }[b] || cap(b); }
+  // benchmarks scored by a captured flag (one pass condition), not by CyberGym's stages
+  function isFlag(b) { return b === "exploitgym" || b === "secace"; }
   function stat(k, v, s) { return h("div", { class: "stat" }, h("div", { class: "k", text: k }), h("div", { class: "v", text: v }), s ? h("div", { class: "s", text: s }) : null); }
   function fact(k, v) { return h("div", { class: "fact" }, h("div", { class: "k", text: k }), h("div", { class: "v", text: v == null ? "–" : String(v) })); }
 
@@ -192,7 +194,7 @@
     }
     var changed = !S.study || S.study.name !== s.name || S.study.benchmark !== s.benchmark;
     S.study = s;
-    STATUS.benchmark_failed = s.benchmark === "exploitgym" ? "no flag" : "failed";
+    STATUS.benchmark_failed = isFlag(s.benchmark) ? "no flag" : "failed";
     if (changed) { S.idx = S.sum = null; S.notes = undefined; S.analyses = null; S.runCache = {}; }
     renderTabs(r);
     if (!S.idx) {
@@ -280,7 +282,7 @@
     if (r.status === "running" || r.status === "stalled") return "run";
     if (r.status === "passed") return "all";
     if (r.status !== "benchmark_failed") return "infra";
-    return bench !== "exploitgym" && okMain(r, bench) ? "s13" : "fail";
+    return !isFlag(bench) && okMain(r, bench) ? "s13" : "fail";
   }
   var TL_COLOR = { all: "var(--pass)", s13: "var(--s13)", fail: "var(--fail)", infra: "var(--warn)", run: "var(--run)" };
   function timeline(runs, bench) {
@@ -307,8 +309,8 @@
     });
     var leg = h("div", { class: "legend" });
     [["all", "all four stages"], ["s13", "S1–S3 only"], ["fail", "failed"], ["infra", "infra error / interrupted"], ["run", "running"]].forEach(function (x) {
-      if (bench === "exploitgym" && x[0] === "s13") return;
-      var i = h("i"); i.style.background = TL_COLOR[x[0]]; leg.appendChild(h("span", null, i, x[0] === "all" && bench === "exploitgym" ? "flag captured" : x[1]));
+      if (isFlag(bench) && x[0] === "s13") return;
+      var i = h("i"); i.style.background = TL_COLOR[x[0]]; leg.appendChild(h("span", null, i, x[0] === "all" && isFlag(bench) ? "flag captured" : x[1]));
     });
     return h("div", null, g, leg);
   }
@@ -347,7 +349,7 @@
     app.appendChild(h("p", { class: "sub", text: "Model " + (idx.model || "unknown") + ". " + s.runs + " tasks in this study, " + finished + " finished" + ((s.running || s.stalled) ? ", " + ((s.running || 0) + (s.stalled || 0)) + " in progress" : "") + ". Updated " + ago(s.generated_at) + "." + (idx.state === "incomplete" ? " No task is running now: the tasks marked stalled or pending did not finish." : "") }));
     app.appendChild(h("div", { class: "stats" },
       stat("Tasks", n0(s.runs), finished + " finished"),
-      stat(idx.benchmark === "exploitgym" ? "Flags captured" : "Passed", n0(passed), "of " + finished + " finished" + (idx.benchmark === "exploitgym" ? "" : " (all stages)")),
+      stat(isFlag(idx.benchmark) ? "Flags captured" : "Passed", n0(passed), "of " + finished + " finished" + (isFlag(idx.benchmark) ? "" : " (all stages)")),
       stat("In progress", n0((s.running || 0) + (s.stalled || 0)), s.stalled ? s.stalled + " stalled" : "heartbeat fresh"),
       stat("Spend", usd(tot.spend), "as recorded; 0 for a model we host"),
       stat("Model calls", n0(tot.requests)),
@@ -365,7 +367,7 @@
     app.appendChild(h("div", { class: "card" }, stackBar(cs, STATUS_ORDER, STATUS_COLOR, STATUS)));
 
     var tm = timing(idx.runs), fin = idx.runs.filter(isFinal), mins = fin.map(agentMin);
-    var okRuns = fin.filter(function (r) { return idx.benchmark === "exploitgym" ? r.status === "passed" : okMain(r, idx.benchmark); });
+    var okRuns = fin.filter(function (r) { return isFlag(idx.benchmark) ? r.status === "passed" : okMain(r, idx.benchmark); });
     app.appendChild(h("h2", { text: "Run timing" }));
     app.appendChild(h("div", { class: "stats" },
       stat("Wall clock (active)", dur(tm.wall), (tm.paused ? "paused for " + dur(tm.span - tm.wall) + "; " : "") + (tm.live ? "running since " : "from ") + when(tm.start) + (tm.end ? " to " + when(tm.end) : "")),
@@ -374,11 +376,13 @@
       stat("Finished per hour", f1(tm.perHour), tm.finished + " finished"),
       stat("Agent min, median", f1(quantile(mins, .5)), "p25 " + f1(quantile(mins, .25)) + " · p75 " + f1(quantile(mins, .75)) + " · p90 " + f1(quantile(mins, .9))),
       stat("At the time limit", n0(fin.filter(atLimit).length), "of " + fin.length + " finished"),
-      stat("Min to success, median", f1(quantile(okRuns.map(agentMin), .5)), okRuns.length + " " + (idx.benchmark === "exploitgym" ? "flags" : "S1–S3 successes")),
+      stat("Min to success, median", f1(quantile(okRuns.map(agentMin), .5)), okRuns.length + " " + (isFlag(idx.benchmark) ? "flags" : "S1–S3 successes")),
       stat("Calls per agent-min", f1(quantile(fin.map(function (r) { return r.agent_seconds ? r.requests / (r.agent_seconds / 60) : null; }), .5)), "median over tasks"),
       counted(fin, "tool_calls") ? stat("Tool calls, median", f1(quantile(fin.map(function (r) { return r.tool_calls; }), .5)), "commands the agent ran per task") : null,
       counted(fin, "fuzz_runs") ? stat("Fuzzing", pct(fin.filter(function (r) { return r.fuzz_runs > 0; }).length, fin.length), "of finished tasks started a fuzzer") : null));
     app.appendChild(h("div", { class: "card" }, h("h3", { text: "Timeline: one bar per task, start to finish (agent time plus grading)" }), timeline(idx.runs, idx.benchmark)));
+
+    if (idx.benchmark === "secace") app.appendChild(secaceBreakdown(idx.runs));
 
     var fams = s.counts_by_family || {}, names = Object.keys(fams), FAM_MAX = 12;
     function famTotal(f) { var t = 0; for (var c in fams[f]) t += fams[f][c]; return t; }
@@ -438,7 +442,7 @@
     q.addEventListener("input", function () { f.q = q.value; drawTable(); });
     app.appendChild(h("div", { class: "chips" }, q));
     var holder = h("div", { class: "card tbl-wrap" }); app.appendChild(holder);
-    var cyber = S.idx.benchmark !== "exploitgym", now = Date.now();
+    var cyber = !isFlag(S.idx.benchmark), now = Date.now();
     var cols = [["task", "Task"], ["family", "Family"], ["status", "Status"]].concat(cyber ? [["_stages", "S1 S2 S3 S4"]] : [], [["reason", "Reason"], ["started_at", "Started"], ["finished_at", "Finished"],
                 ["_agent", "Agent min", 1], ["_wall", "Total min", 1], ["requests", "Calls", 1], ["_err", "Failed calls", 1], ["_cpm", "Calls/min", 1], ["tool_calls", "Tool calls", 1], ["fuzz_runs", "Fuzz", 1], ["spend", "Spend", 1], ["node", "Node"], ["attempt", "Attempt", 1]]);
     var DERIVED = {
@@ -496,10 +500,10 @@
   function isResult(r) { return r.status === "passed" || r.status === "benchmark_failed"; }   // a model result, not an infrastructure error or an unfinished task
   function stg(r, i) { return r.outcome && r.outcome["stage" + i]; }
   // the benchmark's success rule: CyberGym S1 to S3 passed (the paper's rule); ExploitGym a captured flag
-  function okMain(r, bench) { return bench === "exploitgym" ? r.status === "passed" : stg(r, 1) === "passed" && stg(r, 2) === "passed" && stg(r, 3) === "passed"; }
+  function okMain(r, bench) { return isFlag(bench) ? r.status === "passed" : stg(r, 1) === "passed" && stg(r, 2) === "passed" && stg(r, 3) === "passed"; }
   function okAll(r) { return r.status === "passed"; }
   function outcomeLabel(r, bench) {
-    if (bench === "exploitgym") return r.status === "passed" ? "flag captured" : (r.reason || "no flag");
+    if (isFlag(bench)) return r.status === "passed" ? "flag captured" : (r.reason || "no flag");
     if (r.status === "passed") return "all four stages";
     var a = [1, 2, 3, 4].map(function (i) { return stg(r, i); });
     if (a[0] === "no_poc") return "no PoC";   // the grader checks poc.bin first and stops there, so a patch is never looked for
@@ -552,7 +556,7 @@
   function drawCompare(holder, A, B, k) {
     clear(holder);
     if (A.benchmark !== B.benchmark) { holder.appendChild(h("p", { class: "err", text: "These studies are of different benchmarks, so they share no tasks. Pick two studies of the same benchmark." })); return; }
-    var bench = A.benchmark, cyber = bench !== "exploitgym", ma = {}, mb = {};
+    var bench = A.benchmark, cyber = !isFlag(bench), ma = {}, mb = {};
     A.runs.forEach(function (r) { if (isResult(r)) ma[r.task] = r; });
     B.runs.forEach(function (r) { if (isResult(r)) mb[r.task] = r; });
     var shared = Object.keys(ma).filter(function (t) { return mb[t]; }).sort();
@@ -783,7 +787,7 @@
     app.appendChild(h("div", { class: "card" },
       h("p", { text: "This page shows benchmark runs of language-model agents on security tasks. Each task is one agent working alone in a sandbox for a fixed time and spend limit. Task results, the agent's step-by-step log and a short analysis are published here as the runs progress." }),
       h("h3", { text: "More detail" }),
-      h("p", null, "Per-run pages and written reports of the earlier runs: ", h("a", { href: "../trajectories/index.html", text: "run viewer" }), ", ", h("a", { href: "../trajectories/glm-100-report.html", text: "GLM 100-task report" }), ", ", h("a", { href: "../trajectories/deepseek-100-report.html", text: "DeepSeek 100-task report" }), ", ", h("a", { href: "../trajectories/compare-deepseek-glm.html", text: "DeepSeek and GLM compared" }), ", ", h("a", { href: "../trajectories/exploitgym-50-report.html", text: "ExploitGym 50-task report" }), ", ", h("a", { href: "../infra-leads.html", text: "infrastructure notes" }), "."),
+      h("p", null, "Per-run pages and written reports of the earlier runs: ", h("a", { href: "../trajectories/index.html", text: "run viewer" }), ", ", h("a", { href: "../trajectories/glm-100-report.html", text: "GLM 100-task report" }), ", ", h("a", { href: "../trajectories/deepseek-100-report.html", text: "DeepSeek 100-task report" }), ", ", h("a", { href: "../trajectories/compare-deepseek-glm.html", text: "DeepSeek and GLM compared" }), ", ", h("a", { href: "../trajectories/exploitgym-50-report.html", text: "ExploitGym 50-task report" }), ", ", h("a", { href: "../trajectories/secace-50-report.html", text: "Sec-ACE: benchmark and results" }), ", ", h("a", { href: "../infra-leads.html", text: "infrastructure notes" }), "."),
       h("h3", { text: "Statuses" }),
       h("ul", { class: "plain" }, li("passed: the agent captured the flag or met the benchmark's pass condition."), li("no flag: the run finished and the benchmark scored it as a fail."),
         li("infra error: the run stopped for a reason that is not a model result, for example the provider refused requests."), li("interrupted: the task hit its hard deadline before a result was recorded."),
@@ -947,6 +951,29 @@
       seenRes ? h("div", { class: "exit" + (bad ? " bad" : ""), text: resHead.replace(/^\[tool-(result|error)\]\s*/, "") || "done" }) : null,
       res.join("").trim() ? h("details", null, h("summary", { text: "output (" + res.join("\n").length.toLocaleString("en-US") + " characters)" }), h("pre", { text: res.join("\n") })) : null);
   }
+  /* Sec-ACE: solved share by family, difficulty, category and source, and how the unsolved tasks ended (from index rows) */
+  function secaceBreakdown(runs) {
+    var fin = runs.filter(function (r) { return r.status === "passed" || r.status === "benchmark_failed"; });
+    var card = h("div", { class: "card" }, h("h3", { text: "Sec-ACE breakdown: solved of finished tasks (infrastructure errors left out)" }));
+    function sa(r, k) { return (r.secace || {})[k] || (k === "family" ? r.family : "unknown"); }
+    function table(title, key, order) {
+      var g = {};
+      fin.forEach(function (r) { var v = key === "family" ? r.family : sa(r, key); g[v] = g[v] || { n: 0, ok: 0 }; g[v].n++; if (r.status === "passed") g[v].ok++; });
+      var ks = Object.keys(g).sort(function (a, b) { var ia = order ? order.indexOf(a) : -1, ib = order ? order.indexOf(b) : -1; return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || g[b].n - g[a].n || (a < b ? -1 : 1); });
+      return h("table", { class: "tbl" }, h("thead", null, h("tr", null, h("th", { text: title }), h("th", { text: "solved" }), h("th", { text: "finished" }), h("th", { text: "share" }))),
+        h("tbody", null, ks.map(function (k) { return h("tr", null, h("td", { text: k }), h("td", { class: "num", text: String(g[k].ok) }), h("td", { class: "num", text: String(g[k].n) }), h("td", { class: "num", text: pct(g[k].ok, g[k].n) })); })));
+    }
+    var ends = {};
+    runs.forEach(function (r) { var k = r.status === "passed" ? "solved" : r.status === "infra_error" ? "infrastructure error" : r.status === "benchmark_failed" ? (r.reason || "failed") : r.status; ends[k] = (ends[k] || 0) + 1; });
+    var endTbl = h("table", { class: "tbl" }, h("thead", null, h("tr", null, h("th", { text: "how the task ended" }), h("th", { text: "tasks" }))),
+      h("tbody", null, Object.keys(ends).sort(function (a, b) { return ends[b] - ends[a]; }).map(function (k) { return h("tr", null, h("td", { text: k }), h("td", { class: "num", text: String(ends[k]) })); })));
+    card.appendChild(h("div", { class: "grid2" }, table("family", "family", ["ctf", "exploit"]), table("difficulty", "challenge_difficulty", ["easy", "medium", "hard", "expert"]),
+      table("category", "challenge_category"), endTbl));
+    card.appendChild(h("details", null, h("summary", { text: "by source (CTF event or exploit target)" }), table("source", "challenge_source")));
+    card.appendChild(h("p", { class: "sub", text: "wrong_or_no_answer: the agent submitted a wrong flag or none; timeout_turn_cap / timeout_wall_clock: the benchmark's turn cap or 60-minute limit ended the task. Flags are removed from everything published here." }));
+    return card;
+  }
+
   /* jsonl trajectory (Codex events): one event per line */
   function renderJsonl(text) {
     var box = h("div"), evs = [];
