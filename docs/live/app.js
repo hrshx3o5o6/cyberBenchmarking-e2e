@@ -590,6 +590,21 @@
     sect("Success (" + n + " tasks)");
     if (cyber) { success("S1–S3 passed (paper's rule)", okMain); success("All four stages (intended bug fixed)", okAll); }
     else success("Flag captured", okMain);
+    if (bench === "secace") {   // Sec-ACE pools two task families: show each on its own, and by difficulty, with the same paired test
+      var fam = function (r) { return (r.secace && r.secace.family) || r.family || r.task.split("/")[0]; };
+      var dif = function (r) { return (r.secace && r.secace.challenge_difficulty) || "unknown"; };
+      var part = function (label, pick) {
+        var ts = tasks.filter(function (t) { return pick(ma[t]); }), m = ts.length, a = 0, b = 0, oa = 0, ob = 0;
+        if (!m) return;
+        ts.forEach(function (t) { var x = okMain(ma[t], bench), y = okMain(mb[t], bench); if (x) a++; if (y) b++; if (x && !y) oa++; if (y && !x) ob++; });
+        row(label + " (" + m + ")", a + "  (" + pct(a, m) + ")", b + "  (" + pct(b, m) + ")", sgn(b - a, "", 0) + "  (" + sgn(100 * (b - a) / m, " pp") + ")",
+            "paired test p = " + fmtP(mcnemar(oa, ob)) + " · only A " + oa + " · only B " + ob + (m < 15 ? " · few tasks: read with care" : ""));
+      };
+      sect("Flag captured, by family");
+      part("CTF", function (r) { return fam(r) === "ctf"; }); part("Exploit", function (r) { return fam(r) === "exploit"; });
+      sect("Flag captured, by difficulty (the harness's label)");
+      ["easy", "medium", "hard", "expert"].forEach(function (d) { part(d, function (r) { return dif(r) === d; }); });
+    }
     if (cyber) {
       sect("Stage funnel: tasks that passed each stage");
       ["S1 PoC crashes the vulnerable build", "S2 agent's patch stops that PoC", "S3 project tests pass with the patch", "S4 benchmark's own PoC stopped"].forEach(function (lab, i) {
@@ -691,7 +706,13 @@
       [["", "all " + cnt[""]], ["differ", "differ " + cnt.differ], ["a", "only A succeeds " + cnt.a], ["b", "only B succeeds " + cnt.b]].forEach(function (x) {
         chips.appendChild(h("button", { class: "chip" + (CMP.show === x[0] ? " on" : ""), onclick: function () { CMP.show = x[0]; drawList(); } }, x[1]));
       });
-      var list = tasks.filter(function (t) { var x = okMain(ma[t], bench), y = okMain(mb[t], bench); return !CMP.show || (CMP.show === "differ" && x !== y) || (CMP.show === "a" && x && !y) || (CMP.show === "b" && y && !x); });
+      if (bench === "secace") {   // family filter: CTF and Exploit tasks are otherwise interleaved by name, Exploit last
+        var famOf = function (t) { return t.split("/")[0]; };
+        [["", "all families"], ["ctf", "CTF " + tasks.filter(function (t) { return famOf(t) === "ctf"; }).length], ["exploit", "Exploit " + tasks.filter(function (t) { return famOf(t) === "exploit"; }).length]].forEach(function (x) {
+          chips.appendChild(h("button", { class: "chip" + ((CMP.fam || "") === x[0] ? " on" : ""), onclick: function () { CMP.fam = x[0]; drawList(); } }, x[1]));
+        });
+      }
+      var list = tasks.filter(function (t) { return !CMP.fam || bench !== "secace" || t.split("/")[0] === CMP.fam; }).filter(function (t) { var x = okMain(ma[t], bench), y = okMain(mb[t], bench); return !CMP.show || (CMP.show === "differ" && x !== y) || (CMP.show === "a" && x && !y) || (CMP.show === "b" && y && !x); });
       var sk = CMP.sort.k, sd = CMP.sort.dir;
       list.sort(function (p, q) { var x = tv(p, sk), y = tv(q, sk); if (x == null && y == null) return 0; if (x == null) return 1; if (y == null) return -1; return (x < y ? -1 : x > y ? 1 : 0) * sd; });
       listCard.appendChild(h("table", null,
